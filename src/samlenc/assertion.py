@@ -1,0 +1,297 @@
+"""Encrypted assertion handling for a SAML 2.0 service provider."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+
+STATUS_SUCCESS = "urn:oasis:names:tc:SAML:2.0:status:Success"
+
+_WEAK_ALGORITHMS = frozenset(
+    {
+        "http://www.w3.org/2001/04/xmlenc#tripledes-cbc",
+        "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
+        "http://www.w3.org/2001/04/xmlenc#aes192-cbc",
+    }
+)
+
+
+def _text(node):
+    """Return the character data of an XML-like node."""
+    if isinstance(node, str):
+        return node.strip()
+    if isinstance(node, Mapping):
+        value = node.get("#text")
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def _as_list(node):
+    """Return an XML-like node as a list of nodes."""
+    if node is None:
+        return []
+    if isinstance(node, (list, tuple)):
+        return list(node)
+    return [node]
+
+
+def _reject(reason):
+    """Return a rejection result."""
+    return {"ok": False, "reason": reason}
+
+
+def _parse_time(value):
+    """Return an epoch second for an ISO-8601 timestamp."""
+    text = _text(value) if not isinstance(value, str) else value.strip()
+    if not text:
+        raise ValueError("timestamp must be a non-empty string")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError("timestamp is not ISO-8601") from exc
+    if stamp.tzinfo is None:
+        raise ValueError("timestamp must carry a zone")
+    return int(stamp.timestamp())
+
+
+def parse_response(xml_like_dict):
+    """Normalize an XML-like response mapping into plain fields."""
+    if not isinstance(xml_like_dict, Mapping):
+        raise ValueError("response must be a mapping")
+
+    response_id = _text(xml_like_dict.get("@ID"))
+    if not response_id:
+        raise ValueError("response is missing an ID")
+
+    issuer = _text(xml_like_dict.get("Issuer"))
+
+    status = ""
+    status_node = xml_like_dict.get("Status")
+    if isinstance(status_node, Mapping):
+        code = status_node.get("StatusCode")
+        if isinstance(code, Mapping):
+            value = code.get("@Value")
+            status = value.strip() if isinstance(value, str) else _text(code)
+        else:
+            status = _text(code)
+
+    def collect(name):
+        nodes = []
+        for node in _as_list(xml_like_dict.get(name)):
+            if not isinstance(node, Mapping):
+                raise ValueError(name + " entries must be mappings")
+            nodes.append(dict(node))
+        return nodes
+
+    return {
+        "id": response_id,
+        "issuer": issuer,
+        "status": status,
+        "assertions": collect("Assertion"),
+        "encrypted": collect("EncryptedAssertion"),
+    }
+
+
+def check_encrypted_assertion(node, policy):
+    """Check an EncryptedAssertion block before any decryption happens."""
+    if not isinstance(node, Mapping):
+        raise ValueError("encrypted assertion must be a mapping")
+    if not isinstance(policy, Mapping):
+        raise ValueError("policy must be a mapping")
+
+    method = node.get("EncryptionMethod")
+    algorithm = method.get("@Algorithm") if isinstance(method, Mapping) else None
+    if not isinstance(algorithm, str) or algorithm in _WEAK_ALGORITHMS:
+        return _reject("algorithm")
+
+    key_info = node.get("KeyInfo")
+    key_name = ""
+    if isinstance(key_info, Mapping):
+        key_name = _text(key_info.get("KeyName"))
+    if not key_name:
+        return _reject("key-info")
+
+    return {"ok": True, "reason": None}
+
+
+def _collect_attributes(node):
+    """Collect attribute entries from every attribute statement."""
+    collected = []
+    for statement in _as_list(node.get("AttributeStatement")):
+        if not isinstance(statement, Mapping):
+            continue
+        for attribute in _as_list(statement.get("Attribute")):
+            if not isinstance(attribute, Mapping):
+                continue
+            values = [
+                _text(item) for item in _as_list(attribute.get("AttributeValue"))
+            ]
+            collected.append({"Name": _text(attribute.get("@Name")), "Values": values})
+    return collected
+
+
+def unwrap_assertion(decrypted, policy):
+    """Validate a decrypted assertion and normalize its content."""
+    if not isinstance(decrypted, Mapping):
+        raise ValueError("decrypted assertion must be a mapping")
+    if not isinstance(policy, Mapping):
+        raise ValueError("policy must be a mapping")
+
+    assertion_id = _text(decrypted.get("@ID"))
+    if not assertion_id:
+        raise ValueError("assertion is missing an ID")
+
+    signature = decrypted.get("Signature")
+    if not isinstance(signature, Mapping):
+        return {"ok": False, "reason": "signature", "assertion": None}
+
+    subject = decrypted.get("Subject")
+    name_id_node = subject.get("NameID") if isinstance(subject, Mapping) else None
+    name_id = _text(name_id_node)
+    name_id_format = (
+        name_id_node.get("@Format") if isinstance(name_id_node, Mapping) else None
+    )
+    if not name_id:
+        return {"ok": False, "reason": "name-id", "assertion": None}
+
+    return {
+        "ok": True,
+        "reason": None,
+        "assertion": {
+            "id": assertion_id,
+            "issuer": _text(decrypted.get("Issuer")),
+            "name_id": name_id,
+            "name_id_format": name_id_format,
+            "attributes": _collect_attributes(decrypted),
+            "conditions": decrypted.get("Conditions"),
+            "trusted_audiences": list(policy.get("trusted_audiences", ())),
+        },
+    }
+
+
+def map_attributes(attrs, mapping):
+    """Map SAML attribute entries onto application attribute names."""
+    if not isinstance(attrs, Sequence) or isinstance(attrs, (str, bytes)):
+        raise ValueError("attributes must be a sequence")
+    if not isinstance(mapping, Mapping):
+        raise ValueError("mapping must be a mapping")
+
+    entries = []
+    for entry in attrs:
+        if not isinstance(entry, Mapping):
+            raise ValueError("each attribute entry must be a mapping")
+        name = entry.get("Name")
+        values = entry.get("Values")
+        if not isinstance(name, str) or not name:
+            raise ValueError("each attribute entry needs a Name")
+        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+            raise ValueError("each attribute entry needs a Values sequence")
+        entries.append((name, [str(value) for value in values]))
+
+    result = {}
+    for saml_name, spec in mapping.items():
+        if not isinstance(saml_name, str) or not isinstance(spec, Mapping):
+            raise ValueError("mapping entries must be name/description pairs")
+        target = spec.get("target")
+        if not isinstance(target, str) or not target:
+            raise ValueError("each mapping entry needs a target")
+        merged = []
+        seen = {}
+        for name, values in entries:
+            if name == saml_name:
+                seen[name] = values
+        for values in seen.values():
+            merged.extend(values)
+        if not merged:
+            if spec.get("required"):
+                raise ValueError("missing attribute: " + target)
+            continue
+        if spec.get("multi"):
+            result[target] = list(merged)
+        else:
+            if len(merged) != 1:
+                raise ValueError("attribute is single valued: " + target)
+            result[target] = merged[0]
+    return result
+
+
+def _restricted_audiences(conditions):
+    """Return the audiences declared by a Conditions node."""
+    declared = []
+    for restriction in _as_list(conditions.get("AudienceRestriction")):
+        if not isinstance(restriction, Mapping):
+            continue
+        for audience in _as_list(restriction.get("Audience")):
+            value = _text(audience)
+            if value:
+                declared.append(value)
+    return declared
+
+
+def check_conditions(assertion, now):
+    """Check the validity window and the audience set of an assertion."""
+    if not isinstance(assertion, Mapping):
+        raise ValueError("assertion must be a mapping")
+    if isinstance(now, bool) or not isinstance(now, int):
+        raise ValueError("now must be an integer")
+
+    conditions = assertion.get("conditions")
+    if not isinstance(conditions, Mapping):
+        return {"ok": False, "reason": "conditions", "audiences": []}
+
+    declared = _restricted_audiences(conditions)
+    if not _text(conditions.get("@NotBefore")) or not _text(conditions.get("@NotAfter")):
+        return {"ok": False, "reason": "conditions", "audiences": declared}
+
+    not_before = _parse_time(conditions.get("@NotBefore"))
+    not_after = _parse_time(conditions.get("@NotAfter"))
+
+    if now <= not_before:
+        return {"ok": False, "reason": "not-before", "audiences": declared}
+    if now >= not_after:
+        return {"ok": False, "reason": "not-after", "audiences": declared}
+
+    trusted = assertion.get("trusted_audiences")
+    if not isinstance(trusted, Sequence) or isinstance(trusted, (str, bytes)):
+        raise ValueError("assertion must carry trusted_audiences")
+    if not declared or declared[0] not in trusted:
+        return {"ok": False, "reason": "audience", "audiences": declared}
+
+    return {"ok": True, "reason": None, "audiences": declared}
+
+
+def batch_map(items):
+    """Map several independent assertions and report one result per id."""
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        raise ValueError("items must be a sequence")
+
+    results = {}
+    carried = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError("each batch item must be a mapping")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            raise ValueError("each batch item needs an id")
+
+        wrapped = unwrap_assertion(item.get("assertion"), item.get("policy", {}))
+        carried.extend(wrapped["assertion"]["attributes"])
+
+        checked = check_conditions(wrapped["assertion"], item.get("now"))
+        if not checked["ok"]:
+            results[item_id] = {
+                "ok": False,
+                "reason": checked["reason"],
+                "attributes": None,
+            }
+            continue
+
+        results[item_id] = {
+            "ok": True,
+            "reason": None,
+            "attributes": map_attributes(carried, item.get("mapping", {})),
+        }
+    return results
