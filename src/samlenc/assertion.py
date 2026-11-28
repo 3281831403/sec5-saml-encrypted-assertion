@@ -7,14 +7,6 @@ from datetime import datetime
 
 STATUS_SUCCESS = "urn:oasis:names:tc:SAML:2.0:status:Success"
 
-_WEAK_ALGORITHMS = frozenset(
-    {
-        "http://www.w3.org/2001/04/xmlenc#tripledes-cbc",
-        "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
-        "http://www.w3.org/2001/04/xmlenc#aes192-cbc",
-    }
-)
-
 
 def _text(node):
     """Return the character data of an XML-like node."""
@@ -34,6 +26,13 @@ def _as_list(node):
     if isinstance(node, (list, tuple)):
         return list(node)
     return [node]
+
+
+def _policy_list(value):
+    """Coerce a policy collection into a tuple; strings never count as lists."""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return tuple(value)
+    return ()
 
 
 def _reject(reason):
@@ -96,23 +95,51 @@ def parse_response(xml_like_dict):
 
 
 def check_encrypted_assertion(node, policy):
-    """Check an EncryptedAssertion block before any decryption happens."""
+    """Check an EncryptedAssertion block before any decryption happens.
+
+    The three checks run in a fixed order and each names its own rejection
+    reason: algorithm, key-info, reference. Algorithms are accepted only from
+    the policy allow-list -- an unknown algorithm is refused even if it is not
+    on any known-weak list.
+    """
     if not isinstance(node, Mapping):
         raise ValueError("encrypted assertion must be a mapping")
     if not isinstance(policy, Mapping):
         raise ValueError("policy must be a mapping")
 
+    # 1. Encryption algorithm must be explicitly allowed by policy.
     method = node.get("EncryptionMethod")
     algorithm = method.get("@Algorithm") if isinstance(method, Mapping) else None
-    if not isinstance(algorithm, str) or algorithm in _WEAK_ALGORITHMS:
+    allowed_algorithms = _policy_list(policy.get("allowed_algorithms"))
+    if not isinstance(algorithm, str) or algorithm not in allowed_algorithms:
         return _reject("algorithm")
 
+    # 2. The key name must be one of the trusted key names.
     key_info = node.get("KeyInfo")
-    key_name = ""
+    trusted_key_names = _policy_list(policy.get("trusted_key_names"))
+    key_names = []
     if isinstance(key_info, Mapping):
-        key_name = _text(key_info.get("KeyName"))
-    if not key_name:
+        for key_name_node in _as_list(key_info.get("KeyName")):
+            name = _text(key_name_node)
+            if name:
+                key_names.append(name)
+    if not key_names or any(name not in trusted_key_names for name in key_names):
         return _reject("key-info")
+
+    # 3. Every reference must start with '#' and point at an assertion ID that
+    #    belongs to this response.
+    known_ids = frozenset(_policy_list(policy.get("known_ids")))
+    references = _as_list(node.get("Reference"))
+    if not references:
+        return _reject("reference")
+    for reference in references:
+        uri = reference.get("@URI") if isinstance(reference, Mapping) else None
+        if (
+            not isinstance(uri, str)
+            or not uri.startswith("#")
+            or uri[1:] not in known_ids
+        ):
+            return _reject("reference")
 
     return {"ok": True, "reason": None}
 
@@ -133,6 +160,24 @@ def _collect_attributes(node):
     return collected
 
 
+def _signature_covers_assertion(signature, expected_uri):
+    """Return True only when a signature reference points at the assertion ID."""
+    if not isinstance(signature, Mapping):
+        return False
+    signed_info = signature.get("SignedInfo")
+    if not isinstance(signed_info, Mapping):
+        return False
+    references = _as_list(signed_info.get("Reference"))
+    if not references:
+        return False
+    for reference in references:
+        if not isinstance(reference, Mapping):
+            return False
+        if reference.get("@URI") != expected_uri:
+            return False
+    return True
+
+
 def unwrap_assertion(decrypted, policy):
     """Validate a decrypted assertion and normalize its content."""
     if not isinstance(decrypted, Mapping):
@@ -144,8 +189,10 @@ def unwrap_assertion(decrypted, policy):
     if not assertion_id:
         raise ValueError("assertion is missing an ID")
 
+    # A Signature element alone proves nothing: it must carry a reference that
+    # covers the assertion body itself.
     signature = decrypted.get("Signature")
-    if not isinstance(signature, Mapping):
+    if not _signature_covers_assertion(signature, "#" + assertion_id):
         return {"ok": False, "reason": "signature", "assertion": None}
 
     subject = decrypted.get("Subject")
@@ -154,7 +201,12 @@ def unwrap_assertion(decrypted, policy):
     name_id_format = (
         name_id_node.get("@Format") if isinstance(name_id_node, Mapping) else None
     )
-    if not name_id:
+    allowed_formats = _policy_list(policy.get("allowed_name_id_formats"))
+    if (
+        not name_id
+        or not isinstance(name_id_format, str)
+        or name_id_format not in allowed_formats
+    ):
         return {"ok": False, "reason": "name-id", "assertion": None}
 
     return {
@@ -167,7 +219,7 @@ def unwrap_assertion(decrypted, policy):
             "name_id_format": name_id_format,
             "attributes": _collect_attributes(decrypted),
             "conditions": decrypted.get("Conditions"),
-            "trusted_audiences": list(policy.get("trusted_audiences", ())),
+            "trusted_audiences": list(_policy_list(policy.get("trusted_audiences"))),
         },
     }
 
@@ -198,13 +250,20 @@ def map_attributes(attrs, mapping):
         target = spec.get("target")
         if not isinstance(target, str) or not target:
             raise ValueError("each mapping entry needs a target")
+        case_sensitive = bool(spec.get("case_sensitive"))
+
+        # Walk the entries in input order so repeated attribute names merge all
+        # of their values instead of a later occurrence overwriting an earlier
+        # one.
         merged = []
-        seen = {}
         for name, values in entries:
-            if name == saml_name:
-                seen[name] = values
-        for values in seen.values():
-            merged.extend(values)
+            if case_sensitive:
+                matched = name == saml_name
+            else:
+                matched = name.lower() == saml_name.lower()
+            if matched:
+                merged.extend(values)
+
         if not merged:
             if spec.get("required"):
                 raise ValueError("missing attribute: " + target)
@@ -243,33 +302,47 @@ def check_conditions(assertion, now):
         return {"ok": False, "reason": "conditions", "audiences": []}
 
     declared = _restricted_audiences(conditions)
-    if not _text(conditions.get("@NotBefore")) or not _text(conditions.get("@NotAfter")):
+    if not _text(conditions.get("@NotBefore")) or not _text(
+        conditions.get("@NotAfter")
+    ):
         return {"ok": False, "reason": "conditions", "audiences": declared}
 
-    not_before = _parse_time(conditions.get("@NotBefore"))
-    not_after = _parse_time(conditions.get("@NotAfter"))
+    # A missing or unparseable window is a conditions failure, never an
+    # exception that would tear down a whole batch.
+    try:
+        not_before = _parse_time(conditions.get("@NotBefore"))
+        not_after = _parse_time(conditions.get("@NotAfter"))
+    except ValueError:
+        return {"ok": False, "reason": "conditions", "audiences": declared}
 
-    if now <= not_before:
+    # Closed interval: equality with either endpoint is still valid.
+    if now < not_before:
         return {"ok": False, "reason": "not-before", "audiences": declared}
-    if now >= not_after:
+    if now > not_after:
         return {"ok": False, "reason": "not-after", "audiences": declared}
 
     trusted = assertion.get("trusted_audiences")
     if not isinstance(trusted, Sequence) or isinstance(trusted, (str, bytes)):
         raise ValueError("assertion must carry trusted_audiences")
-    if not declared or declared[0] not in trusted:
+    # The declared set must equal the trusted set exactly: a subset match or a
+    # single matching audience is not enough.
+    if set(declared) != set(trusted):
         return {"ok": False, "reason": "audience", "audiences": declared}
 
     return {"ok": True, "reason": None, "audiences": declared}
 
 
 def batch_map(items):
-    """Map several independent assertions and report one result per id."""
+    """Map several independent assertions and report one result per id.
+
+    Every item carries its own assertion, policy, mapping and current time.
+    A failure is reported only on that item's own result (with attributes left
+    empty) and never interrupts the remaining items or leaks state into them.
+    """
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         raise ValueError("items must be a sequence")
 
     results = {}
-    carried = []
     for item in items:
         if not isinstance(item, Mapping):
             raise ValueError("each batch item must be a mapping")
@@ -277,21 +350,41 @@ def batch_map(items):
         if not isinstance(item_id, str) or not item_id:
             raise ValueError("each batch item needs an id")
 
-        wrapped = unwrap_assertion(item.get("assertion"), item.get("policy", {}))
-        carried.extend(wrapped["assertion"]["attributes"])
-
-        checked = check_conditions(wrapped["assertion"], item.get("now"))
-        if not checked["ok"]:
+        def fail(reason):
             results[item_id] = {
                 "ok": False,
-                "reason": checked["reason"],
+                "reason": reason,
                 "attributes": None,
             }
+
+        try:
+            policy = item.get("policy", {})
+            wrapped = unwrap_assertion(item.get("assertion"), policy)
+            if not wrapped["ok"]:
+                fail(wrapped["reason"])
+                continue
+            assertion = wrapped["assertion"]
+
+            checked = check_conditions(assertion, item.get("now"))
+            if not checked["ok"]:
+                fail(checked["reason"])
+                continue
+
+            try:
+                attributes = map_attributes(
+                    assertion["attributes"], item.get("mapping", {})
+                )
+            except ValueError:
+                fail("attribute")
+                continue
+        except (TypeError, ValueError):
+            # Defensive: malformed item input fails only this item.
+            fail("conditions")
             continue
 
         results[item_id] = {
             "ok": True,
             "reason": None,
-            "attributes": map_attributes(carried, item.get("mapping", {})),
+            "attributes": attributes,
         }
     return results
